@@ -1,0 +1,247 @@
+import logging
+import random
+import select
+import time
+import psycopg2
+import psycopg2.extensions
+from psycopg2.extras import execute_values
+
+import credentials
+
+# Configure structured logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+
+pg_credentials = credentials.PgCredentials()
+
+# Configuration
+RETRY_DELAY = 2
+MAX_RETRY = 60
+BATCH_SIZE = 100
+LISTEN_TIMEOUT = 5.0
+
+UPSERT_SQL = """
+INSERT INTO farm.field_orders (
+    fo_id, fa_type_cd, dispatch_group_cd, account_id,
+    instructions, pole_no, creation_datetime, status,
+    dispatched_datetime, metering_setup, account_name,
+    billing_cycle, meter_no, discon_seal, index_reading,
+    latitude, longitude, address, emc_pole, rate_sched,
+    book_no, serial_no, sp_type_cd, extraction_datetime,
+    zd_id, sp_id
+)
+VALUES %s
+ON CONFLICT (fo_id)
+DO UPDATE SET
+    fa_type_cd = EXCLUDED.fa_type_cd,
+    dispatch_group_cd = EXCLUDED.dispatch_group_cd,
+    account_id = EXCLUDED.account_id,
+    instructions = EXCLUDED.instructions,
+    pole_no = EXCLUDED.pole_no,
+    creation_datetime = EXCLUDED.creation_datetime,
+    status = EXCLUDED.status,
+    dispatched_datetime = EXCLUDED.dispatched_datetime,
+    metering_setup = EXCLUDED.metering_setup,
+    account_name = EXCLUDED.account_name,
+    billing_cycle = EXCLUDED.billing_cycle,
+    meter_no = EXCLUDED.meter_no,
+    discon_seal = EXCLUDED.discon_seal,
+    index_reading = EXCLUDED.index_reading,
+    latitude = EXCLUDED.latitude,
+    longitude = EXCLUDED.longitude,
+    address = EXCLUDED.address,
+    emc_pole = EXCLUDED.emc_pole,
+    rate_sched = EXCLUDED.rate_sched,
+    book_no = EXCLUDED.book_no,
+    serial_no = EXCLUDED.serial_no,
+    sp_type_cd = EXCLUDED.sp_type_cd,
+    extraction_datetime = EXCLUDED.extraction_datetime,
+    zd_id = EXCLUDED.zd_id,
+    sp_id = EXCLUDED.sp_id;
+"""
+
+SOURCE_BATCH_SELECT_SQL = """
+SELECT 
+    fo_id, fa_type_cd, dispatch_group_cd, account_id,
+    instructions, pole_no, creation_datetime, 'Available' AS status,
+    dispatched_datetime, metering_setup, account_name,
+    billing_cycle, meter_no, discon_seal, index_reading,
+    latitude, longitude, address, emc_pole, rate_sched,
+    book_no, serial_no, sp_type_cd, extraction_datetime,
+    ext_id AS zd_id, sp_id
+FROM dispatch_dev.dispatch_orders
+WHERE fo_id = ANY(%s)
+"""
+
+INITIAL_SYNC_SQL = """
+SELECT 
+    fo_id, fa_type_cd, dispatch_group_cd, account_id,
+    instructions, pole_no, creation_datetime, 'Available' AS status,
+    dispatched_datetime, metering_setup, account_name,
+    billing_cycle, meter_no, discon_seal, index_reading,
+    latitude, longitude, address, emc_pole, rate_sched,
+    book_no, serial_no, sp_type_cd, extraction_datetime,
+    ext_id AS zd_id, sp_id
+FROM dispatch_dev.dispatch_orders
+WHERE extraction_datetime > %s
+ORDER BY extraction_datetime
+"""
+
+UPDATE_SYNC_STATE_SQL = """
+UPDATE farm.sync_state
+SET last_sync = NOW() AT TIME ZONE 'Asia/Manila'
+WHERE sync_name = 'dispatch_orders'
+"""
+
+GET_LAST_SYNC_SQL = """
+SELECT last_sync
+FROM farm.sync_state
+WHERE sync_name = 'dispatch_orders'
+"""
+
+
+def get_connections():
+    """Establish and return source and target database connections."""
+    source_conn = psycopg2.connect(
+        dbname=pg_credentials.database_common,
+        user=pg_credentials.user,
+        password=pg_credentials.password,
+        host=pg_credentials.host,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5
+    )
+    source_conn.set_isolation_level(
+        psycopg2.extensions.ISOLATION_LEVEL_AUTOCOMMIT
+    )
+
+    target_conn = psycopg2.connect(
+        dbname=pg_credentials.database_apas,
+        user=pg_credentials.user,
+        password=pg_credentials.password,
+        host=pg_credentials.host,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5
+    )
+
+    return source_conn, target_conn
+
+
+def initial_sync(source_conn, target_conn):
+    """Sync all missing rows from source to target since last sync timestamp."""
+    logging.info("Running startup catch-up sync...")
+
+    with target_conn.cursor() as tgt_cur:
+        tgt_cur.execute(GET_LAST_SYNC_SQL)
+        result = tgt_cur.fetchone()
+        last_sync = result[0] if result else None
+
+    with source_conn.cursor() as src_cur:
+        src_cur.execute(INITIAL_SYNC_SQL, (last_sync,))
+        rows = src_cur.fetchall()
+
+    if not rows:
+        logging.info("No missing records to catch up.")
+        return
+
+    logging.info(f"Fetched {len(rows)} rows to catch up. Processing in batches...")
+
+    # Process in chunks using execute_values for speed
+    with target_conn:
+        with target_conn.cursor() as tgt_cur:
+            for i in range(0, len(rows), BATCH_SIZE):
+                batch = rows[i:i + BATCH_SIZE]
+                execute_values(tgt_cur, UPSERT_SQL, batch)
+
+            tgt_cur.execute(UPDATE_SYNC_STATE_SQL)
+
+    logging.info(f"Startup sync complete. Rows synced: {len(rows)}")
+
+
+def process_batch(source_conn, target_conn, fo_ids):
+    """Fetch and upsert a batch of order IDs."""
+    if not fo_ids:
+        return
+
+    with source_conn.cursor() as src_cur:
+        src_cur.execute(SOURCE_BATCH_SELECT_SQL, (list(fo_ids),))
+        rows = src_cur.fetchall()
+
+    if not rows:
+        return
+
+    with target_conn:
+        with target_conn.cursor() as tgt_cur:
+            execute_values(tgt_cur, UPSERT_SQL, rows)
+            tgt_cur.execute(UPDATE_SYNC_STATE_SQL)
+
+    logging.info(f"Synced batch of {len(rows)} records.")
+
+
+def run_pipeline():
+    """Main pipeline execution loop with auto-reconnect logic."""
+    backoff = RETRY_DELAY
+
+    while True:
+        source = None
+        target = None
+
+        try:
+            logging.info("Connecting to databases...")
+            source, target = get_connections()
+            logging.info("Connected successfully.")
+
+            # Run catch-up sync before listening for live updates
+            initial_sync(source, target)
+
+            with source.cursor() as src_cur:
+                src_cur.execute("LISTEN dispatch_orders_sync;")
+
+            backoff = RETRY_DELAY
+            logging.info("Realtime sync running, listening for notifications...")
+
+            while True:
+                # Wait for notifications with a timeout
+                if select.select([source], [], [], LISTEN_TIMEOUT) == ([], [], []):
+                    continue
+
+                source.poll()
+
+                # Collect all available notifications to process in bulk
+                pending_ids = set()
+                while source.notifies:
+                    notify = source.notifies.pop(0)
+                    if notify.payload:
+                        pending_ids.add(notify.payload)
+
+                if pending_ids:
+                    process_batch(source, target, pending_ids)
+
+        except Exception as err:
+            logging.error(f"Pipeline error or connection loss: {err}")
+            logging.info(f"Retrying connection in {backoff:.2f} seconds...")
+
+            sleep_time = backoff + random.uniform(0, 1)
+            time.sleep(sleep_time)
+            backoff = min(backoff * 2, MAX_RETRY)
+
+        finally:
+            if source:
+                try:
+                    source.close()
+                except Exception:
+                    pass
+            if target:
+                try:
+                    target.close()
+                except Exception:
+                    pass
+
+
+if __name__ == "__main__":
+    run_pipeline()
